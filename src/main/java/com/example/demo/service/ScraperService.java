@@ -122,68 +122,89 @@ public class ScraperService {
     }
 
     String targetUrl = ALLOWED_DOMAIN + date;
-    // Use WebScraping.AI: js=true + wait_for ensures DOM is hydrated; server-side timeout=25s,
-    // Jsoup client timeout=60s to allow headless rendering of the full 1.8MB+ page
-    String webScrapingUrl =
-        "https://api.webscraping.ai/html?api_key="
-            + apiKey
-            + "&proxy=residential&js=true"
-            + "&timeout=25000"
-            + "&url="
-            + java.net.URLEncoder.encode(targetUrl, java.nio.charset.StandardCharsets.UTF_8);
+    String encodedUrl =
+        java.net.URLEncoder.encode(targetUrl, java.nio.charset.StandardCharsets.UTF_8);
+    List<String> proxyTypes = List.of("datacenter", "residential", "stealth");
 
-    try {
-      Document doc = htmlFetcher.fetch(webScrapingUrl);
+    List<Horse> horses = new ArrayList<>();
 
-      List<Horse> horses = new ArrayList<>();
+    for (String proxyType : proxyTypes) {
+      String webScrapingUrl =
+          "https://api.webscraping.ai/html?api_key="
+              + apiKey
+              + "&proxy="
+              + proxyType
+              + "&country=fr&js=true&timeout=25000&url="
+              + encodedUrl;
 
-      // 1. Try standard DOM selector if elements were rendered into the DOM
-      Elements horseElements = doc.select("div.font-semibold.text-gray-900");
-      for (Element el : horseElements) {
-        String name = el.text().trim();
-        if (!name.isEmpty()) {
+      Document doc;
+      try {
+        doc = htmlFetcher.fetch(webScrapingUrl);
+      } catch (IOException e) {
+        log.warn("Fetch failed with proxy={}: {}", proxyType, e.getMessage());
+        continue;
+      }
+
+      if (doc.title().contains("Accès refusé")) {
+        log.warn("Blocked (403) with proxy={}, trying next proxy...", proxyType);
+        continue;
+      }
+
+      horses = extractHorses(doc);
+      if (!horses.isEmpty()) {
+        log.info("Successfully scraped {} horses from {} using proxy={}", horses.size(), targetUrl, proxyType);
+        break;
+      }
+      log.warn("No horses found with proxy={}, trying next proxy...", proxyType);
+    }
+
+    HorseList result = new HorseList(horses);
+
+    if (!horses.isEmpty()) {
+      try {
+        CacheWrapper wrapper = new CacheWrapper(currentCacheKey, result);
+        String json = objectMapper.writeValueAsString(wrapper);
+        bucketConf
+            .getS3Client()
+            .putObject(
+                PutObjectRequest.builder().bucket(bucketName).key(s3Key).build(),
+                RequestBody.fromString(json));
+      } catch (Exception e) {
+        log.warn("Failed to write cache to S3", e);
+      }
+    }
+
+    return result;
+  }
+
+  private List<Horse> extractHorses(Document doc) {
+    List<Horse> horses = new ArrayList<>();
+
+    // 1. Try standard DOM selector if elements were rendered into the DOM
+    Elements horseElements = doc.select("div.font-semibold.text-gray-900");
+    for (Element el : horseElements) {
+      String name = el.text().trim();
+      if (!name.isEmpty()) {
+        horses.add(new Horse(name));
+      }
+    }
+
+    // 2. Fallback: Parse Next.js SSR hydration payload directly from HTML
+    if (horses.isEmpty()) {
+      Pattern p =
+          Pattern.compile(
+              "\\\\\"cheval\\\\\":\\{\\\\\"id\\\\\":\\d+,\\\\\"nom\\\\\":\\\\\"([^\\\\\"]+)\\\\\"");
+      Matcher m = p.matcher(doc.html());
+      java.util.Set<String> seen = new java.util.LinkedHashSet<>();
+      while (m.find()) {
+        String name = m.group(1).trim();
+        if (!name.isEmpty() && seen.add(name)) {
           horses.add(new Horse(name));
         }
       }
-
-      // 2. Fallback: Parse Next.js SSR hydration payload directly from HTML
-      if (horses.isEmpty()) {
-        java.util.regex.Pattern p =
-            java.util.regex.Pattern.compile(
-                "\\\\\"cheval\\\\\":\\{\\\\\"id\\\\\":\\d+,\\\\\"nom\\\\\":\\\\\"([^\\\\\"]+)\\\\\"");
-        java.util.regex.Matcher m = p.matcher(doc.html());
-        java.util.Set<String> seen = new java.util.LinkedHashSet<>();
-        while (m.find()) {
-          String name = m.group(1).trim();
-          if (!name.isEmpty() && seen.add(name)) {
-            horses.add(new Horse(name));
-          }
-        }
-      }
-
-      log.info("Successfully scraped {} horses from {}", horses.size(), targetUrl);
-      HorseList result = new HorseList(horses);
-
-      if (!horses.isEmpty()) {
-        try {
-          CacheWrapper wrapper = new CacheWrapper(currentCacheKey, result);
-          String json = objectMapper.writeValueAsString(wrapper);
-          bucketConf
-              .getS3Client()
-              .putObject(
-                  PutObjectRequest.builder().bucket(bucketName).key(s3Key).build(),
-                  RequestBody.fromString(json));
-        } catch (Exception e) {
-          log.warn("Failed to write cache to S3", e);
-        }
-      }
-
-      return result;
-
-    } catch (IOException e) {
-      log.error("Failed to connect or parse the URL: {}", targetUrl, e);
-      throw new RuntimeException("Failed to fetch data from the target website.");
     }
+
+    return horses;
   }
 
   public CachePruneResult pruneAndOptionallyRescrape(boolean dryRun, boolean reScrape) {
